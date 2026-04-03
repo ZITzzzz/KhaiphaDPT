@@ -1,13 +1,15 @@
 """
 Garbage Classifier — Desktop App (YOLOv8n-cls)
-Yêu cầu: pip install ultralytics pillow opencv-python
+Yêu cầu: pip install ultralytics pillow opencv-python matplotlib
 Model: runs/classify/garbage_yolo/weights/best.pt
 """
 import os
 import sys
 import csv
+import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import cv2
@@ -78,14 +80,105 @@ RECYCLE_TIPS = {
     "white-glass": "Tái chế cùng nhóm thủy tinh.",
 }
 
-LOG_FILE = "classification_log.csv"
+# ─── Database (SQLite) ────────────────────────────────────────────────────────
+DB_PATH = "garbage_log.db"
+_db_lock = threading.Lock()
+
+def init_db():
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS predictions (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp  TEXT NOT NULL,
+                mode       TEXT,
+                class_en   TEXT,
+                class_vi   TEXT,
+                confidence REAL,
+                bin_cat    TEXT
+            )
+        """)
+        conn.commit()
+
+def db_insert(ts, mode, class_en, class_vi, confidence, bin_cat):
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute(
+                "INSERT INTO predictions (timestamp, mode, class_en, class_vi, confidence, bin_cat)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                (ts, mode, class_en, class_vi, confidence, bin_cat)
+            )
+            conn.commit()
+
+def db_fetch(limit=100, days=None):
+    """Trả về list of tuples: (id, timestamp, mode, class_vi, confidence, bin_cat)"""
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            if days is not None:
+                since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+                rows = conn.execute(
+                    "SELECT id, timestamp, mode, class_vi, confidence, bin_cat"
+                    " FROM predictions WHERE timestamp >= ? ORDER BY id DESC LIMIT ?",
+                    (since, limit)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT id, timestamp, mode, class_vi, confidence, bin_cat"
+                    " FROM predictions ORDER BY id DESC LIMIT ?",
+                    (limit,)
+                ).fetchall()
+    return rows
+
+def db_count_by_class(days=None):
+    """Trả về dict {class_vi: count}"""
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            if days is not None:
+                since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+                rows = conn.execute(
+                    "SELECT class_vi, COUNT(*) FROM predictions"
+                    " WHERE timestamp >= ? GROUP BY class_vi ORDER BY COUNT(*) DESC",
+                    (since,)
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT class_vi, COUNT(*) FROM predictions"
+                    " GROUP BY class_vi ORDER BY COUNT(*) DESC"
+                ).fetchall()
+    return {r[0]: r[1] for r in rows}
+
+def db_total(days=None):
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            if days is not None:
+                since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+                result = conn.execute(
+                    "SELECT COUNT(*) FROM predictions WHERE timestamp >= ?", (since,)
+                ).fetchone()
+            else:
+                result = conn.execute("SELECT COUNT(*) FROM predictions").fetchone()
+    return result[0] if result else 0
+
+def db_clear():
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("DELETE FROM predictions")
+            conn.commit()
+
+def db_fetch_all_for_export():
+    with _db_lock:
+        with sqlite3.connect(DB_PATH) as conn:
+            rows = conn.execute(
+                "SELECT timestamp, mode, class_en, class_vi, confidence, bin_cat"
+                " FROM predictions ORDER BY id ASC"
+            ).fetchall()
+    return rows
 
 # ─── Prediction ──────────────────────────────────────────────────────────────
 def predict_pil(pil_img):
     """Trả về list [(class_en, conf), ...] sắp xếp theo conf giảm dần."""
     results = model.predict(pil_img, imgsz=224, verbose=False)
     probs = results[0].probs
-    top_indices = probs.top5          # list 5 index
+    top_indices = probs.top5
     top_confs   = probs.top5conf.tolist()
     top3 = [(MODEL_CLASSES[top_indices[i]], float(top_confs[i])) for i in range(3)]
     return top3
@@ -98,13 +191,12 @@ def predict_frame(frame_bgr):
 # ─── App state ───────────────────────────────────────────────────────────────
 class AppState:
     def __init__(self):
-        self.mode    = "image"   # image | webcam | video
+        self.mode    = "image"
         self.capture = None
         self.running = False
         self.thread  = None
 
 state = AppState()
-log_entries = []   # list of dicts cho CSV export
 
 # ─── GUI setup ───────────────────────────────────────────────────────────────
 root = tk.Tk()
@@ -112,11 +204,11 @@ root.title("Garbage Classifier — YOLOv8")
 root.geometry("1050x680")
 root.configure(bg="#f0f6f0")
 
+init_db()
 load_model()
 
 style = ttk.Style()
 style.configure("TButton", padding=6, font=("Segoe UI", 11))
-style.configure("Green.TButton", padding=6, font=("Segoe UI", 11))
 
 # ── Sidebar ──
 sidebar = tk.Frame(root, bg="#2e7d32", width=210)
@@ -138,31 +230,31 @@ def set_mode_video():
     stop_stream()
     state.mode = "video"
 
-btn_img = ttk.Button(sidebar, text="Tải ảnh",           command=set_mode_image)
+btn_img = ttk.Button(sidebar, text="Tải ảnh",            command=set_mode_image)
 btn_cam = ttk.Button(sidebar, text="Webcam (real-time)", command=set_mode_webcam)
-btn_vid = ttk.Button(sidebar, text="Video file",         command=set_mode_video)
+btn_vid = ttk.Button(sidebar, text="Video file",          command=set_mode_video)
 for b in (btn_img, btn_cam, btn_vid):
     b.pack(fill="x", padx=14, pady=6)
 
 tk.Frame(sidebar, bg="#4caf50", height=1).pack(fill="x", padx=14, pady=10)
 
-btn_start = ttk.Button(sidebar, text="▶ Start", command=lambda: start_stream())
-btn_stop  = ttk.Button(sidebar, text="■ Stop",  command=lambda: stop_stream())
-btn_csv   = ttk.Button(sidebar, text="Xuất CSV", command=lambda: export_csv())
-for b in (btn_start, btn_stop, btn_csv):
+btn_start   = ttk.Button(sidebar, text="▶ Start",    command=lambda: start_stream())
+btn_stop    = ttk.Button(sidebar, text="■ Stop",     command=lambda: stop_stream())
+btn_csv     = ttk.Button(sidebar, text="Xuất CSV",   command=lambda: export_csv())
+btn_history = ttk.Button(sidebar, text="Lịch sử",   command=lambda: show_history())
+btn_stats   = ttk.Button(sidebar, text="Thống kê",  command=lambda: show_stats())
+for b in (btn_start, btn_stop, btn_csv, btn_history, btn_stats):
     b.pack(fill="x", padx=14, pady=4)
 
 # ── Main area ──
 main = tk.Frame(root, bg="#f0f6f0")
 main.pack(side="left", fill="both", expand=True, padx=10, pady=12)
 
-# Display canvas
 display_frame = tk.Frame(main, bg="#dff0d8", bd=1, relief="flat")
 display_frame.pack(side="top", fill="both", expand=True)
 img_label = tk.Label(display_frame, bg="#dff0d8")
 img_label.pack(expand=True, padx=10, pady=10)
 
-# Result panel
 result_panel = tk.Frame(main, bg="#f0f6f0")
 result_panel.pack(side="bottom", fill="x", pady=4)
 
@@ -206,7 +298,6 @@ BAR_WIDTH = 300
 
 # ─── UI helpers ──────────────────────────────────────────────────────────────
 def update_result_ui(top3):
-    """top3: list of (class_en, conf)"""
     if not top3:
         return
     best_en, best_conf = top3[0]
@@ -215,16 +306,14 @@ def update_result_ui(top3):
     bin_text.config(text=f"Thùng: {BIN_MAP.get(best_en, '—')}")
     tip_text.config(text=f"Gợi ý: {RECYCLE_TIPS.get(best_en, '—')}")
 
+    colors = ["#2e7d32", "#66bb6a", "#a5d6a7"]
     for i, (lbl, bar_bg, bar_fill, pct_lbl) in enumerate(bar_rows):
         if i < len(top3):
             en, conf = top3[i]
             vi = VI_NAMES.get(en, en)
             lbl.config(text=vi[:18])
-            fill_w = int(conf * BAR_WIDTH)
-            bar_fill.place(x=0, y=0, width=fill_w, height=14)
+            bar_fill.place(x=0, y=0, width=int(conf * BAR_WIDTH), height=14)
             pct_lbl.config(text=f"{conf*100:.1f}%")
-            # màu bar theo rank
-            colors = ["#2e7d32", "#66bb6a", "#a5d6a7"]
             bar_fill.config(bg=colors[i])
         else:
             lbl.config(text="—")
@@ -251,17 +340,13 @@ def show_pil_image(pil_img):
 
 def add_log(mode, class_en, conf):
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
-    log_entries.append({
-        "time": ts,
-        "mode": mode,
-        "class_en": class_en,
-        "class_vi": VI_NAMES.get(class_en, class_en),
-        "confidence": f"{conf*100:.2f}%",
-        "bin": BIN_MAP.get(class_en, "—"),
-    })
+    class_vi = VI_NAMES.get(class_en, class_en)
+    bin_cat  = BIN_MAP.get(class_en, "—")
+    db_insert(ts, mode, class_en, class_vi, conf, bin_cat)
 
 def export_csv():
-    if not log_entries:
+    rows = db_fetch_all_for_export()
+    if not rows:
         messagebox.showinfo("Xuất CSV", "Chưa có dữ liệu phân loại.")
         return
     path = filedialog.asksaveasfilename(
@@ -271,11 +356,137 @@ def export_csv():
     )
     if not path:
         return
+    headers = ["time", "mode", "class_en", "class_vi", "confidence", "bin"]
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.DictWriter(f, fieldnames=log_entries[0].keys())
-        writer.writeheader()
-        writer.writerows(log_entries)
-    messagebox.showinfo("Xuất CSV", f"Đã lưu {len(log_entries)} dòng vào:\n{path}")
+        writer = csv.writer(f)
+        writer.writerow(headers)
+        for r in rows:
+            ts, mode, class_en, class_vi, conf, bin_cat = r
+            writer.writerow([ts, mode, class_en, class_vi, f"{conf*100:.2f}%", bin_cat])
+    messagebox.showinfo("Xuất CSV", f"Đã lưu {len(rows)} dòng vào:\n{path}")
+
+# ─── Popup: Lịch sử ──────────────────────────────────────────────────────────
+def show_history():
+    win = tk.Toplevel(root)
+    win.title("Lịch sử phân loại")
+    win.geometry("820x480")
+    win.configure(bg="#f0f6f0")
+    win.grab_set()
+
+    cols = ("STT", "Thời gian", "Chế độ", "Loại rác", "Tin cậy", "Thùng rác")
+    col_w = (45, 145, 80, 130, 80, 160)
+
+    frame_tree = tk.Frame(win, bg="#f0f6f0")
+    frame_tree.pack(fill="both", expand=True, padx=10, pady=10)
+
+    sb = ttk.Scrollbar(frame_tree, orient="vertical")
+    tree = ttk.Treeview(frame_tree, columns=cols, show="headings",
+                        yscrollcommand=sb.set, selectmode="browse")
+    sb.config(command=tree.yview)
+    sb.pack(side="right", fill="y")
+    tree.pack(side="left", fill="both", expand=True)
+
+    for col, w in zip(cols, col_w):
+        tree.heading(col, text=col)
+        tree.column(col, width=w, anchor="center")
+
+    def reload():
+        for item in tree.get_children():
+            tree.delete(item)
+        rows = db_fetch(limit=200)
+        for idx, row in enumerate(rows, 1):
+            rid, ts, mode, class_vi, conf, bin_cat = row
+            tree.insert("", "end", values=(
+                len(rows) - idx + 1, ts, mode, class_vi,
+                f"{conf*100:.1f}%", bin_cat
+            ))
+
+    def clear_history():
+        if messagebox.askyesno("Xóa lịch sử",
+                               "Bạn có chắc muốn xóa toàn bộ lịch sử phân loại?"):
+            db_clear()
+            reload()
+            messagebox.showinfo("Xóa lịch sử", "Đã xóa toàn bộ lịch sử.")
+
+    btn_frame = tk.Frame(win, bg="#f0f6f0")
+    btn_frame.pack(fill="x", padx=10, pady=(0, 8))
+    ttk.Button(btn_frame, text="Làm mới",      command=reload).pack(side="left", padx=4)
+    ttk.Button(btn_frame, text="Xóa lịch sử", command=clear_history).pack(side="left", padx=4)
+    ttk.Button(btn_frame, text="Đóng",         command=win.destroy).pack(side="right", padx=4)
+
+    reload()
+
+# ─── Popup: Thống kê ─────────────────────────────────────────────────────────
+def show_stats():
+    try:
+        import matplotlib
+        matplotlib.use("TkAgg")
+        from matplotlib.figure import Figure
+        from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+    except ImportError:
+        messagebox.showerror("Thiếu thư viện",
+                             "Cần cài matplotlib:\npip install matplotlib")
+        return
+
+    win = tk.Toplevel(root)
+    win.title("Thống kê phân loại")
+    win.geometry("760x560")
+    win.configure(bg="#f0f6f0")
+    win.grab_set()
+
+    # Bộ lọc thời gian
+    filter_var = tk.StringVar(value="all")
+    filter_frame = tk.Frame(win, bg="#f0f6f0")
+    filter_frame.pack(fill="x", padx=14, pady=(10, 4))
+    tk.Label(filter_frame, text="Khoảng thời gian:", bg="#f0f6f0",
+             font=("Segoe UI", 10)).pack(side="left", padx=(0, 8))
+    for txt, val in [("Hôm nay", "today"), ("7 ngày", "7d"), ("Tất cả", "all")]:
+        tk.Radiobutton(filter_frame, text=txt, variable=filter_var, value=val,
+                       bg="#f0f6f0", font=("Segoe UI", 10),
+                       command=lambda: refresh_chart()).pack(side="left", padx=6)
+
+    # Nhãn tổng
+    info_var = tk.StringVar(value="")
+    tk.Label(win, textvariable=info_var, bg="#f0f6f0",
+             font=("Segoe UI", 10, "italic"), fg="#555").pack(anchor="w", padx=14)
+
+    # Canvas matplotlib
+    fig = Figure(figsize=(7, 4), dpi=96, facecolor="#f0f6f0")
+    ax  = fig.add_subplot(111)
+    canvas = FigureCanvasTkAgg(fig, master=win)
+    canvas.get_tk_widget().pack(fill="both", expand=True, padx=10, pady=4)
+
+    def refresh_chart():
+        val = filter_var.get()
+        days = None if val == "all" else (1 if val == "today" else 7)
+        data = db_count_by_class(days=days)
+        total = db_total(days=days)
+
+        ax.clear()
+        ax.set_facecolor("#f9fbe7")
+        if not data:
+            ax.text(0.5, 0.5, "Chưa có dữ liệu",
+                    ha="center", va="center", transform=ax.transAxes,
+                    fontsize=13, color="#888")
+        else:
+            labels = list(data.keys())
+            counts = list(data.values())
+            bars = ax.barh(labels[::-1], counts[::-1], color="#4caf50", edgecolor="#2e7d32")
+            for bar, cnt in zip(bars, counts[::-1]):
+                ax.text(bar.get_width() + 0.1, bar.get_y() + bar.get_height() / 2,
+                        str(cnt), va="center", ha="left", fontsize=9, color="#333")
+            ax.set_xlabel("Số lần phân loại", fontsize=10)
+            ax.set_title("Phân bố loại rác", fontsize=12, color="#2e7d32")
+            fig.tight_layout()
+
+        label_txt = {
+            "today": "Hôm nay", "7d": "7 ngày qua", "all": "Tất cả"
+        }.get(val, "")
+        info_var.set(f"Tổng: {total} lần phân loại ({label_txt})")
+        canvas.draw()
+
+    ttk.Button(win, text="Đóng", command=win.destroy).pack(pady=(4, 8))
+    refresh_chart()
 
 # ─── Image mode ──────────────────────────────────────────────────────────────
 def load_image_file():
@@ -304,7 +515,7 @@ def stream_loop(cap, is_video_file=False):
         frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         show_pil_image(Image.fromarray(frame_rgb))
 
-        if frame_count % 3 == 0:   # predict mỗi 3 frame để tiết kiệm CPU
+        if frame_count % 3 == 0:
             try:
                 top3 = predict_frame(frame)
                 update_result_ui(top3)
@@ -385,6 +596,7 @@ def show_banner():
     draw.text((30, 190), "  • Video    — phân loại từ file video", fill="#555555", font=f_small)
     draw.text((30, 230), "Nhấn [Start] để bắt đầu webcam/video", fill="#2e7d32", font=f_small)
     draw.text((30, 270), f"Model: {MODEL_PATH}", fill="#888888", font=f_small)
+    draw.text((30, 310), "DB: garbage_log.db (lịch sử tự động lưu)", fill="#888888", font=f_small)
     show_pil_image(banner)
 
 # ─── Close ───────────────────────────────────────────────────────────────────
