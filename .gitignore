@@ -1,0 +1,21 @@
+# Large files / datasets
+garbage_classification/
+dataset/
+garbage_classification.zip
+garbage_classifier_model.h5
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Jupyter checkpoints
+.ipynb_checkpoints/
+
+# Virtual envs
+venv/
+.env/
+
+# OS files
+.DS_Store
+Thumbs.db
